@@ -4,12 +4,18 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      release-tag:
+        description: Published version tag to verify (for example, v1.14.4)
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.release-tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -17,7 +23,8 @@ jobs:
     name: Validate release
     uses: ./.github/workflows/validate.yml
     with:
-      release-tag: ${{ github.ref_name }}
+      revision: refs/tags/${{ inputs.release-tag || github.ref_name }}
+      release-tag: ${{ inputs.release-tag || github.ref_name }}
 
   release:
     name: Publish validated release (Draft)
@@ -41,13 +48,70 @@ jobs:
           (cd dist && sha256sum --check SHA256SUMS.txt)
           echo "OK: release assets exist"
 
-      - name: Create GitHub Release (DRAFT) and upload asset
-        uses: softprops/action-gh-release@v2
-        with:
-          draft: true
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          files: |
-            dist/*.zip
-            dist/module.json
-            dist/SHA256SUMS.txt
+      - name: Prepare or verify GitHub release assets
+        shell: python
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release-tag || github.ref_name }}
+          VERIFY_ONLY: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import time
+
+          tag = os.environ["RELEASE_TAG"]
+          verify_only = os.environ.get("VERIFY_ONLY") == "true"
+          checksums = Path("dist/SHA256SUMS.txt")
+          paths = [
+              checksums.parent / line.split(maxsplit=1)[1]
+              for line in checksums.read_text(encoding="ascii").splitlines()
+          ]
+          paths.append(checksums)
+          digests = {}
+          for path in paths:
+              with path.open("rb") as stream:
+                  digests[path.name] = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
+
+          # Re-read release state after each write, even if GitHub reported an error.
+          for delay in (1, 2, 4, 8, 0):
+              result = subprocess.run(
+                  ["gh", "release", "view", tag, "--json", "isDraft,assets"],
+                  capture_output=True, text=True,
+              )
+              if result.returncode == 0:
+                  release = json.loads(result.stdout)
+                  if verify_only and release["isDraft"]:
+                      raise SystemExit(f"Release {tag} must be published before verification")
+                  uploaded = {
+                      asset["name"]: asset.get("digest")
+                      for asset in release["assets"] if asset["state"] == "uploaded"
+                  }
+                  missing = [str(path) for path in paths if path.name not in uploaded]
+                  mismatched = [
+                      name for name, digest in digests.items() if name in uploaded and uploaded[name] != digest
+                  ]
+                  if mismatched:
+                      raise SystemExit(f"SHA-256 mismatch for {tag}: {', '.join(mismatched)}")
+                  if not missing:
+                      print(f"OK: all {len(paths)} assets of {tag} match the validated build (SHA-256)")
+                      break
+                  if not release["isDraft"]:
+                      raise SystemExit(f"Published release {tag} is missing: {', '.join(missing)}")
+                  if delay:
+                      subprocess.run(["gh", "release", "upload", tag, *missing])
+              elif result.stderr.strip() == "release not found" and not verify_only:
+                  if delay:
+                      subprocess.run(
+                          ["gh", "release", "create", tag, "--verify-tag", "--draft", "--generate-notes"]
+                      )
+              else:
+                  print(result.stderr.strip(), flush=True)
+
+              if delay:
+                  time.sleep(delay)
+          else:
+              raise SystemExit(f"Could not verify release assets for {tag} after retries")

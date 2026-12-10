@@ -22,7 +22,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: validate-${{ github.workflow }}-${{ github.ref }}
+  group: validate-${{ github.workflow }}-${{ inputs.revision || github.ref }}
   cancel-in-progress: true
 
 jobs:
